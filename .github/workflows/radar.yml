@@ -1,0 +1,110 @@
+name: market-radar
+
+# 三个 cron = 三个"到点"，真正的执行由 pipeline.py 的守卫按美东/北京时间判定，
+# 这样美国夏令时切换不需要改 workflow（EDT 走 12:00 UTC 那条，EST 走 13:00 UTC 那条）。
+on:
+  schedule:
+    - cron: "0 23 * * 0-4"   # 北京 07:00 早报（= 前一日 23:00 UTC，UTC 周日-周四 = 北京周一-周五）
+    - cron: "0 12 * * 1-5"   # 美东 08:00 盘前（夏令时 EDT = UTC-4）
+    - cron: "0 13 * * 1-5"   # 美东 08:00 盘前（冬令时 EST = UTC-5）
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "auto | am（北京早报）| pre（盘前）| now（强制跑）"
+        default: "auto"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: market-radar
+  cancel-in-progress: false
+
+jobs:
+  brief:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # 行情：Actions 是美国 IP，直连即可，关掉本地代理逻辑
+      RADAR_PROXY: "off"
+      # 推理：任何 OpenAI 兼容端点。默认 DeepSeek，换成 OpenAI/内部网关只改这两个变量
+      LLM_API_KEY: ${{ secrets.LLM_API_KEY || secrets.DEEPSEEK_API_KEY }}
+      LLM_BASE_URL: ${{ vars.LLM_BASE_URL || 'https://api.deepseek.com' }}
+      LLM_MODEL: ${{ vars.LLM_MODEL || 'deepseek-chat' }}
+      # 邮件
+      SMTP_HOST: ${{ secrets.SMTP_HOST }}
+      SMTP_PORT: ${{ secrets.SMTP_PORT }}
+      SMTP_USER: ${{ secrets.SMTP_USER }}
+      SMTP_PASS: ${{ secrets.SMTP_PASS }}
+      MAIL_TO: ${{ secrets.MAIL_TO }}
+      MAIL_FROM: ${{ secrets.MAIL_FROM }}
+      # 企业微信群机器人
+      WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}
+      WECOM_WEBHOOK_MENTION: ${{ vars.WECOM_WEBHOOK_MENTION }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run pipeline (guard decides whether to actually send)
+        id: run
+        shell: bash
+        run: |
+          set +e
+          python pipeline.py "${{ github.event.inputs.mode || 'auto' }}"
+          code=$?
+          echo "exit=$code" >> "$GITHUB_OUTPUT"
+          if [ "$code" -eq 3 ]; then
+            echo "skipped by guard (outside window / NYSE closed)" > skipped.txt
+            echo "ran=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$code" -ne 0 ]; then
+            echo "::error::pipeline failed with exit $code"
+            exit "$code"
+          fi
+          echo "ran=true" >> "$GITHUB_OUTPUT"
+
+      - name: Job summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## Market Radar run"
+            echo ""
+            echo "- mode: \`${{ github.event.inputs.mode || 'auto' }}\`  exit: \`${{ steps.run.outputs.exit }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          latest=$(ls -t reports/*/*/*.md 2>/dev/null | head -1)
+          if [ -n "$latest" ]; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            head -c 18000 "$latest" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: radar-${{ github.run_id }}
+          path: |
+            snapshot.json
+            brief.md
+            reports/
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Commit report to repo (ledger)
+        if: steps.run.outputs.ran == 'true'
+        shell: bash
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add reports
+          if git diff --cached --quiet; then
+            echo "no report changes"
+            exit 0
+          fi
+          git commit -m "radar: $(date -u +%Y-%m-%d) report"
+          git push

@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""Pipeline orchestrator: guard -> radar -> report -> LLM -> deliver -> archive.
+
+Modes
+  am   北京 07:00 早报（隔夜美股收盘 + 未来两周日历）
+  pre  美东 08:00 盘前（开盘前 1h，含盘后/隔夜消息面与当日事件）
+  auto 由当前时间自动判定（GitHub Actions 用这个：cron 多触发，守卫决定跑不跑）
+  now  跳过守卫与休市判断，强制跑（本地调试用）
+
+Exit codes: 0 ran, 3 skipped by guard (workflow treats as success).
+
+Guards are deliberately conservative - a wrong "skip" costs one brief, a wrong
+"run" spams both channels at 2am.
+"""
+import json
+import os
+import re
+import sys
+import time
+import traceback
+from datetime import date, datetime, timedelta, timezone
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CST = timezone(timedelta(hours=8))
+
+# Windows has no IANA tz database; prefer zoneinfo, fall back to the US DST rule.
+try:
+    from zoneinfo import ZoneInfo
+    ET_ZONE = ZoneInfo("America/New_York")
+except Exception:  # noqa: BLE001
+    ET_ZONE = None
+
+
+# ------------------------------------------------------------------- clocks
+def _nth_weekday(year, month, weekday, n):
+    """weekday: 0=Mon .. 6=Sun; n: 1-based (negative = from end)."""
+    d = date(year, month, 1)
+    if n > 0:
+        off = (weekday - d.weekday()) % 7
+        return d + timedelta(days=off + 7 * (n - 1))
+    nxt = date(year + (month == 12), month % 12 + 1, 1)
+    d = nxt - timedelta(days=1)
+    off = (d.weekday() - weekday) % 7
+    return d - timedelta(days=off + 7 * (-n - 1))
+
+
+def _easter(year):
+    a, b, c = year % 19, year // 100, year % 100
+    d, e = b // 4, b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = c // 4, c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    day = ((h + l - 7 * m + 114) % 31) + 1
+    return date(year, month, day)
+
+
+def _observed(d):
+    """Sat -> Fri before, Sun -> Mon after (US federal rule)."""
+    if d.weekday() == 5:
+        return d - timedelta(days=1)
+    if d.weekday() == 6:
+        return d + timedelta(days=1)
+    return d
+
+
+def nyse_holidays(year):
+    days = {
+        _observed(date(year, 1, 1)),          # New Year
+        _nth_weekday(year, 1, 0, 3),          # MLK
+        _nth_weekday(year, 2, 0, 3),          # Presidents
+        _easter(year) - timedelta(days=2),    # Good Friday
+        _nth_weekday(year, 5, 0, -1),         # Memorial
+        _observed(date(year, 6, 19)),         # Juneteenth
+        _observed(date(year, 7, 4)),          # Independence
+        _nth_weekday(year, 9, 0, 1),          # Labor
+        _nth_weekday(year, 11, 3, 4),         # Thanksgiving
+        _observed(date(year, 12, 25)),        # Christmas
+    }
+    return {d.isoformat() for d in days}
+
+
+def is_trading_day(d):
+    if d.weekday() >= 5:
+        return False
+    return d.isoformat() not in nyse_holidays(d.year)
+
+
+def ny_now():
+    if ET_ZONE is not None:
+        return datetime.now(timezone.utc).astimezone(ET_ZONE)
+    utc = datetime.now(timezone.utc)
+    y = utc.year
+    dst = _nth_weekday(y, 3, 6, 2) <= utc.date() < _nth_weekday(y, 11, 6, 1)
+    return utc.astimezone(timezone(timedelta(hours=-4 if dst else -5)))
+
+
+# ------------------------------------------------------------------- guards
+AM_WINDOW = (7, 0, 9, 0)      # 北京 07:00-09:00
+PRE_WINDOW = (7, 40, 9, 20)   # 美东 07:40-09:20（容忍 Actions cron 排队延迟）
+
+
+def _in_window(dt, win):
+    cur = dt.hour * 60 + dt.minute
+    return win[0] * 60 + win[1] <= cur < win[2] * 60 + win[3]
+
+
+def decide(mode):
+    et = ny_now()
+    cst = datetime.now(timezone.utc).astimezone(CST)
+    if mode == "now":
+        eff = "pre"
+        return True, f"forced run ({eff})", eff
+    if mode == "am":
+        eff = "am"
+    elif mode == "pre":
+        eff = "pre"
+    else:
+        if _in_window(cst, AM_WINDOW):
+            eff = "am"
+        elif _in_window(et, PRE_WINDOW):
+            eff = "pre"
+        else:
+            return False, f"outside windows (CST {cst:%H:%M}, ET {et:%H:%M})", None
+    if not is_trading_day(et.date()):
+        # 早报在 CST 早晨看的是前一夜的美股；只有当"今天美东"休市且模式为 pre 才跳过
+        if eff == "pre" or not is_trading_day(et.date() - timedelta(days=1)):
+            return False, f"NYSE closed {et.date()}", eff
+    return True, f"{eff} window ok (CST {cst:%H:%M}, ET {et:%H:%M})", eff
+
+
+# ------------------------------------------------------------------ helpers
+def prev_regime():
+    """Pull the regime line from the newest archived report, for day-over-day Δ."""
+    reps = os.path.join(HERE, "reports")
+    if not os.path.isdir(reps):
+        return ""
+    files = []
+    for root, _, fs in os.walk(reps):
+        files += [os.path.join(root, f) for f in fs if f.endswith(".md")]
+    if not files:
+        return ""
+    latest = max(files, key=os.path.getmtime)
+    try:
+        txt = open(latest, encoding="utf-8").read()
+        m = re.search(r"## 1\) 市场位置：(.+)", txt)
+        return f"昨日报告（{os.path.basename(latest)}）：{m.group(1).strip()}" if m else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def subject_for(eff, score, regime, brief):
+    hi = re.search(r"\| (\d{2}-\d{2}) \d{2}:\d{2} \| [\d\-]+ [\d:]+ \| ([^|]+)\| HIGH", brief)
+    tag = hi.group(2).strip() if hi else ""
+    head = "盘前" if eff == "pre" else "早报"
+    et = ny_now()
+    return (f"[MarketRadar] {datetime.now(CST):%m-%d} {head} | "
+            f"{regime.split('(')[0].strip()} {score}/10"
+            + (f" | 今日: {tag}" if tag else ""))
+
+
+def main(argv):
+    mode = "auto"
+    args = [a for a in argv[1:]]
+    for i, a in enumerate(args):
+        if a in ("--mode", "-m") and i + 1 < len(args):
+            mode = args[i + 1]
+        elif a.startswith("--mode="):
+            mode = a.split("=", 1)[1]
+        elif not a.startswith("-") and a in ("auto", "am", "pre", "now"):
+            mode = a
+    dry = os.environ.get("DRY_RUN") in ("1", "true", "yes")
+    t0 = time.time()
+
+    ok, why, eff = decide(mode)
+    print(f"[guard] {ok} - {why}")
+    if not ok:
+        print("[guard] skipping")
+        return 3
+
+    import radar
+    import report
+    import llm
+    import notify
+
+    print("[1/5] fetching data ...")
+    radar.main()
+
+    print("[2/5] building deterministic brief ...")
+    report.main()
+
+    brief_path = os.path.join(HERE, "brief.md")
+    brief = open(brief_path, encoding="utf-8").read()
+    hdr = f"> 模式：{'盘前（美东开盘前）' if eff == 'pre' else '早报（北京早晨看隔夜）'} · 生成于 {datetime.now(CST):%Y-%m-%d %H:%M} CST\n"
+    brief = brief.replace("\n\n## 1)", "\n\n" + hdr + "\n## 1)", 1)
+
+    print("[3/5] LLM analysis ...")
+    ctx = prev_regime()
+    section, meta = llm.analyse(brief, ctx)
+    print("[llm]", json.dumps(meta, ensure_ascii=False)[:400])
+    full = brief + section
+
+    snap = json.load(open(os.path.join(HERE, "snapshot.json"), encoding="utf-8"))
+    regime = snap["regime"]["regime"]
+    score = snap["regime"]["score"]
+    subj = subject_for(eff, score, regime, brief)
+
+    print("[4/5] delivering ...")
+    if dry:
+        os.environ["DRY_RUN"] = "1"
+    results = notify.send_all(subj, full)
+    print("[notify]", json.dumps(results, ensure_ascii=False)[:600])
+
+    print("[5/5] archiving ...")
+    et = ny_now()
+    outdir = os.path.join(HERE, "reports", f"{et:%Y}", f"{et:%m}")
+    os.makedirs(outdir, exist_ok=True)
+    out = os.path.join(outdir, f"{et:%Y-%m-%d}-{eff}.md")
+    with open(out, "w", encoding="utf-8") as f:
+        f.write(full)
+    print(f"[archive] {out}")
+    print(f"[done] {time.time() - t0:.1f}s")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv))
+    except SystemExit:
+        raise
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+        sys.exit(1)
