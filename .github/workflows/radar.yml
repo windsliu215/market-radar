@@ -49,6 +49,22 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Connectivity probe (which sources are reachable from this runner)
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: |
+          probe() {
+            printf '%-46s ' "$1"
+            curl -sS -m 20 -o /dev/null -w '%{http_code} %{time_total}s' "$2" 2>&1 || echo ' FAIL'
+            echo ''
+          }
+          probe 'fred (multi-series zip)' 'https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS10,DGS2,BAMLH0A0HYM2'
+          probe 'treasury.gov yield csv' 'https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rates.csv/2026/all?type=daily_treasury_yield_curve&field_tdr_date_value=2026&_format=csv'
+          probe 'yahoo chart' 'https://query2.finance.yahoo.com/v8/finance/chart/%5EGSPC?range=5d&interval=1d'
+          probe 'tradingview calendar' 'https://economic-calendar.tradingview.com/events?from=2026-01-01T00:00:00.000Z&to=2026-01-02T00:00:00.000Z&countries=US'
+          probe 'api.deepseek.com' 'https://api.deepseek.com/v1/models'
+
       - name: Run pipeline (guard decides whether to actually send)
         id: run
         shell: bash

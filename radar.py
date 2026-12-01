@@ -172,14 +172,14 @@ def load_fred():
     """One multi-series request first; per-series fallback if FRED throttles us."""
     url = ("https://fred.stlouisfed.org/graph/fredgraph.csv?id=" + ",".join(FRED_SERIES))
     out = {}
-    raw = fetch(url, proxy_first=False, tries=3, timeout=40)
+    raw = fetch(url, proxy_first=False, tries=2, timeout=20)
     if raw:
         out = _parse_fred_frames(raw)
     missing = [s for s in FRED_SERIES if s not in out]
     if missing:
         def one(sid):
             r = fetch(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}",
-                      proxy_first=False, tries=2, timeout=20)
+                      proxy_first=False, tries=1, timeout=12)
             if not r:
                 return {}
             return _parse_fred_frames(r)
@@ -189,8 +189,90 @@ def load_fred():
         ERRORS.append(f"fred fallback used for {len(missing)} series"
                       if len(out) > len(FRED_SERIES) - len(missing) else
                       f"fred incomplete ({len(missing)} series missing)")
+    # 财政部官网兜底：FRED 在某些云 IP 上不可达
+    need = [k for k in ("DGS2", "DGS10", "DGS30", "DFII10", "T10Y2Y") if k not in out]
+    if need:
+        try:
+            tb = load_treasury()
+            filled = [k for k in need if k in tb]
+            for k in filled:
+                out[k] = tb[k]
+            if filled:
+                ERRORS.append("treasury.gov filled: " + ",".join(filled))
+        except Exception as e:  # noqa: BLE001
+            ERRORS.append(f"treasury fallback failed: {type(e).__name__}")
     return out
 
+# ------------------------------------------------- treasury (FRED fallback)
+def _series_from_pairs(pairs):
+    """pairs: [(date_str, value)] -> same shape as a FRED entry."""
+    pairs = [(d, v) for d, v in pairs if v is not None]
+    if not pairs:
+        return None
+    pairs.sort(key=lambda x: x[0])
+    vals = [v for _, v in pairs]
+    return {
+        "asof": pairs[-1][0],
+        "last": vals[-1],
+        "d1_chg": round(vals[-1] - vals[-2], 4) if len(vals) > 1 else None,
+        "m1_chg": round(vals[-1] - vals[-22], 4) if len(vals) > 22 else None,
+        "min_1y": round(min(vals[-260:]), 3),
+        "max_1y": round(max(vals[-260:]), 3),
+    }
+
+
+def load_treasury():
+    """home.treasury.gov daily yield CSVs (nominal + real).
+
+    Independent of FRED, which is unreachable from some cloud IPs.
+    Supplies the whole rates block: 2Y/10Y/30Y, real 10Y, 2s10s."""
+    year = datetime.now(timezone.utc).year
+
+    def csv(kind):
+        url = ("https://home.treasury.gov/resource-center/data-chart-center/"
+               f"interest-rates/daily-treasury-rates.csv/{year}/all?type={kind}"
+               f"&field_tdr_date_value={year}&_format=csv")
+        raw = fetch(url, proxy_first=False, tries=2, timeout=25)
+        return raw.decode("utf-8", "replace") if raw else None
+
+    def parse(text, colmap):
+        if not text:
+            return {}
+        rows = [r for r in text.strip().splitlines() if r.strip()]
+        if len(rows) < 3:
+            return {}
+        head = [h.strip().strip('"') for h in rows[0].split(',')]
+        idx = {h: head.index(h) for h in colmap if h in head}
+        cols = {colmap[h]: [] for h in idx}
+        for line in rows[1:]:
+            parts = [c.strip().strip('"') for c in line.split(',')]
+            if len(parts) < len(head):
+                continue
+            try:
+                d = datetime.strptime(parts[0], "%m/%d/%Y").strftime("%Y-%m-%d")
+            except ValueError:
+                continue
+            for h, dst in colmap.items():
+                if h in idx:
+                    try:
+                        cols[dst].append((d, float(parts[idx[h]])))
+                    except (ValueError, IndexError):
+                        pass
+        return cols
+
+    out = {}
+    out.update(parse(csv("daily_treasury_yield_curve"),
+                     {"2 Yr": "DGS2", "10 Yr": "DGS10", "30 Yr": "DGS30"}))
+    out.update(parse(csv("daily_treasury_real_yield_curve"), {"10 YR": "DFII10"}))
+
+    res = {k: _series_from_pairs(v) for k, v in out.items()}
+    res = {k: v for k, v in res.items() if v}
+    if "DGS10" in res and "DGS2" in res:
+        spread = dict(res["DGS10"])
+        spread["last"] = round(res["DGS10"]["last"] - res["DGS2"]["last"], 3)
+        spread["min_1y"], spread["max_1y"] = None, None  # 派生值不继承单腿区间
+        res["T10Y2Y"] = spread
+    return res
 # -------------------------------------------------------------- calendar
 def load_calendar(days=21):
     """TradingView economic calendar (free, JSON, importance 1=high 0=med -1=low)."""
