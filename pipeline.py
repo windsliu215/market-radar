@@ -120,7 +120,8 @@ def last_session(day):
 def archive_path(eff, et, cst):
     """am 按北京日期命名（读者看的那天），pre 按美东日期命名。"""
     day = cst.date() if eff == "am" else et.date()
-    return os.path.join(HERE, "reports", f"{day:%Y}", f"{day:%m}", f"{day}-{eff}.md")
+    root = os.environ.get("REPORT_DIR") or "reports"  # 本地试跑用 reports-local，避免和 Actions 的台账冲突
+    return os.path.join(HERE, root, f"{day:%Y}", f"{day:%m}", f"{day}-{eff}.md")
 
 
 def decide(mode):
@@ -160,7 +161,7 @@ def decide(mode):
 # ------------------------------------------------------------------ helpers
 def prev_regime():
     """Pull the regime line from the newest archived report, for day-over-day Δ."""
-    reps = os.path.join(HERE, "reports")
+    reps = os.path.join(HERE, os.environ.get("REPORT_DIR") or "reports")
     if not os.path.isdir(reps):
         return ""
     files = []
