@@ -63,6 +63,24 @@ def _open(url, use_proxy, timeout=9, headers=None):
         return r.read()
 
 
+
+def _curl(url, use_proxy, timeout=35):
+    """Last-resort transport. Some CDNs (FRED behind its WAF) stall urllib
+    from cloud IPs while answering curl instantly - so fall back to it."""
+    import shutil
+    import subprocess
+    exe = shutil.which("curl")
+    if not exe:
+        raise RuntimeError("curl not available")
+    cmd = [exe, "-sS", "--max-time", str(timeout), "-A", "Mozilla/5.0",
+           "--compressed"]
+    if use_proxy and PROXY:
+        cmd += ["-x", PROXY]
+    cmd.append(url)
+    out = subprocess.run(cmd, capture_output=True, timeout=timeout + 10)
+    if out.returncode != 0 or not out.stdout:
+        raise RuntimeError(out.stderr.decode("utf-8", "replace")[:120])
+    return out.stdout
 def fetch(url, proxy_first=True, tries=2, timeout=9, headers=None):
     mode = proxy_first
     for _ in range(tries):
@@ -71,6 +89,16 @@ def fetch(url, proxy_first=True, tries=2, timeout=9, headers=None):
         except Exception as e:  # noqa: BLE001
             last = e
             mode = not mode
+    # urllib 全军覆没 -> 试 curl（云 IP 上 FRED 这类 CDN 经常只对 curl 友好）
+    for use_proxy in ((True, False) if proxy_first else (False, True)):
+        if use_proxy and not PROXY:
+            continue
+        try:
+            data = _curl(url, use_proxy)
+            LOG.append(("ok", "curl" + ("+proxy" if use_proxy else ""), url))
+            return data
+        except Exception as e:  # noqa: BLE001
+            last = e
     ERRORS.append(f"{url.split('/')[2]}: {str(last)[:60]}")
     return None
 
@@ -158,6 +186,7 @@ def _parse_fred_frames(raw):
             continue
         vals = [v for _, v in series]
         out[h] = {
+            "src": "fred",
             "asof": series[-1][0],
             "last": vals[-1],
             "d1_chg": round(vals[-1] - vals[-2], 4) if len(vals) > 1 else None,
@@ -201,10 +230,11 @@ def load_fred():
                 ERRORS.append("treasury.gov filled: " + ",".join(filled))
         except Exception as e:  # noqa: BLE001
             ERRORS.append(f"treasury fallback failed: {type(e).__name__}")
-    return out
+    _cache_save(out)
+    return _cache_fill(out)
 
 # ------------------------------------------------- treasury (FRED fallback)
-def _series_from_pairs(pairs):
+def _series_from_pairs(pairs, src="treasury"):
     """pairs: [(date_str, value)] -> same shape as a FRED entry."""
     pairs = [(d, v) for d, v in pairs if v is not None]
     if not pairs:
@@ -212,6 +242,7 @@ def _series_from_pairs(pairs):
     pairs.sort(key=lambda x: x[0])
     vals = [v for _, v in pairs]
     return {
+        "src": src,
         "asof": pairs[-1][0],
         "last": vals[-1],
         "d1_chg": round(vals[-1] - vals[-2], 4) if len(vals) > 1 else None,
@@ -273,6 +304,45 @@ def load_treasury():
         spread["min_1y"], spread["max_1y"] = None, None  # 派生值不继承单腿区间
         res["T10Y2Y"] = spread
     return res
+
+# --------------------------------------------------------------- cache
+CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
+CACHE_FILE = os.path.join(CACHE_DIR, "fred.json")
+
+
+def _cache_load():
+    try:
+        with open(CACHE_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _cache_save(fred):
+    """Persist last-good values so a dead source degrades to stale, not to a hole."""
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        merged = _cache_load()
+        for k, v in fred.items():
+            if isinstance(v, dict) and v.get("src") == "fred":
+                merged[k] = v
+        with open(CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(merged, f, ensure_ascii=False, indent=1)
+    except Exception as e:  # noqa: BLE001
+        ERRORS.append(f"cache write: {type(e).__name__}")
+
+
+def _cache_fill(fred):
+    used = []
+    for k, v in _cache_load().items():
+        if k not in fred and isinstance(v, dict) and v.get("last") is not None:
+            item = dict(v)
+            item["src"] = "cache"
+            fred[k] = item
+            used.append(k + "(" + str(v.get("asof")) + ")")
+    if used:
+        ERRORS.append("cache filled: " + ", ".join(sorted(used)[:6]))
+    return fred
 # -------------------------------------------------------------- calendar
 def load_calendar(days=21):
     """TradingView economic calendar (free, JSON, importance 1=high 0=med -1=low)."""

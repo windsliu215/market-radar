@@ -171,8 +171,9 @@ def main():
         if k not in F:
             continue
         v = F[k]
-        A(f"| {name} | {fmt(v['last'], 3 if abs(v['last'] or 0) < 100 else 0)} | {v['asof']} | "
-          f"{v['d1_chg']} | {v['m1_chg']} | {v['min_1y']}~{v['max_1y']} |")
+        stale = " ⚠️缓存" if v.get("src") == "cache" else ""
+        A(f"| {name} | {fmt(v['last'], 3 if abs(v['last'] or 0) < 100 else 0)}{stale} | {v['asof']} | "
+          f"{v['d1_chg']} | {v['m1_chg']} | {fv(v['min_1y'])}~{fv(v['max_1y'])} |")
     A("")
 
     # ---------------- events
