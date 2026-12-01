@@ -123,4 +123,14 @@ jobs:
             exit 0
           fi
           git commit -m "radar: $(date -u +%Y-%m-%d) report"
-          git push
+          for attempt in 1 2 3; do
+            if git push; then
+              echo "pushed on attempt $attempt"
+              exit 0
+            fi
+            echo "push raced with another commit, rebasing (attempt $attempt)"
+            git pull --rebase --autostash origin "${GITHUB_REF_NAME}" || true
+            sleep 3
+          done
+          echo "::error::could not push report after 3 attempts"
+          exit 1
