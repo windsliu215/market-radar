@@ -65,22 +65,32 @@ def _open(url, use_proxy, timeout=9, headers=None):
 
 
 def _curl(url, use_proxy, timeout=35):
-    """Last-resort transport. Some CDNs (FRED behind its WAF) stall urllib
-    from cloud IPs while answering curl instantly - so fall back to it."""
+    """Last-resort transport.
+
+    Some WAFs (FRED behind theirs) stall urllib from cloud IPs and reject
+    HTTP/2 via curl; plain HTTP/1.1 with curl's own UA is what survives.
+    """
     import shutil
     import subprocess
     exe = shutil.which("curl")
     if not exe:
         raise RuntimeError("curl not available")
-    cmd = [exe, "-sS", "--max-time", str(timeout), "-A", "Mozilla/5.0",
-           "--compressed"]
-    if use_proxy and PROXY:
-        cmd += ["-x", PROXY]
-    cmd.append(url)
-    out = subprocess.run(cmd, capture_output=True, timeout=timeout + 10)
-    if out.returncode != 0 or not out.stdout:
-        raise RuntimeError(out.stderr.decode("utf-8", "replace")[:120])
-    return out.stdout
+    variants = ([], ["-A", "Mozilla/5.0", "--http1.1"], ["--http2"])
+    last = None
+    for extra in variants:
+        cmd = [exe, "-sS", "--http1.1", "--max-time", str(timeout)] + extra
+        if use_proxy and PROXY:
+            cmd += ["-x", PROXY]
+        cmd.append(url)
+        try:
+            out = subprocess.run(cmd, capture_output=True, timeout=timeout + 10)
+            if out.returncode == 0 and out.stdout:
+                return out.stdout
+            last = RuntimeError(out.stderr.decode("utf-8", "replace")[:120])
+        except Exception as e:  # noqa: BLE001
+            last = e
+    raise last or RuntimeError("curl failed")
+
 def fetch(url, proxy_first=True, tries=2, timeout=9, headers=None, prefer_curl=False):
     if prefer_curl:  # 某些 CDN 只对 curl 友好（FRED 的 WAF 就是）
         for use_proxy in ((True, False) if proxy_first else (False, True)):
