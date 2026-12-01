@@ -81,7 +81,15 @@ def _curl(url, use_proxy, timeout=35):
     if out.returncode != 0 or not out.stdout:
         raise RuntimeError(out.stderr.decode("utf-8", "replace")[:120])
     return out.stdout
-def fetch(url, proxy_first=True, tries=2, timeout=9, headers=None):
+def fetch(url, proxy_first=True, tries=2, timeout=9, headers=None, prefer_curl=False):
+    if prefer_curl:  # 某些 CDN 只对 curl 友好（FRED 的 WAF 就是）
+        for use_proxy in ((True, False) if proxy_first else (False, True)):
+            if use_proxy and not PROXY:
+                continue
+            try:
+                return _curl(url, use_proxy, timeout=max(timeout, 25))
+            except Exception as e:  # noqa: BLE001
+                last = e
     mode = proxy_first
     for _ in range(tries):
         try:
@@ -201,14 +209,14 @@ def load_fred():
     """One multi-series request first; per-series fallback if FRED throttles us."""
     url = ("https://fred.stlouisfed.org/graph/fredgraph.csv?id=" + ",".join(FRED_SERIES))
     out = {}
-    raw = fetch(url, proxy_first=False, tries=2, timeout=20)
+    raw = fetch(url, proxy_first=False, tries=2, timeout=20, prefer_curl=True)
     if raw:
         out = _parse_fred_frames(raw)
     missing = [s for s in FRED_SERIES if s not in out]
     if missing:
         def one(sid):
             r = fetch(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}",
-                      proxy_first=False, tries=1, timeout=12)
+                      proxy_first=False, tries=1, timeout=12, prefer_curl=True)
             if not r:
                 return {}
             return _parse_fred_frames(r)
