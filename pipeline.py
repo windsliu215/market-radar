@@ -108,6 +108,21 @@ def _in_window(dt, win):
     return win[0] * 60 + win[1] <= cur < win[2] * 60 + win[3]
 
 
+def last_session(day):
+    d = day
+    for _ in range(12):
+        if is_trading_day(d):
+            return d
+        d -= timedelta(days=1)
+    return day
+
+
+def archive_path(eff, et, cst):
+    """am 按北京日期命名（读者看的那天），pre 按美东日期命名。"""
+    day = cst.date() if eff == "am" else et.date()
+    return os.path.join(HERE, "reports", f"{day:%Y}", f"{day:%m}", f"{day}-{eff}.md")
+
+
 def decide(mode):
     et = ny_now()
     cst = datetime.now(timezone.utc).astimezone(CST)
@@ -125,10 +140,20 @@ def decide(mode):
             eff = "pre"
         else:
             return False, f"outside windows (CST {cst:%H:%M}, ET {et:%H:%M})", None
-    if not is_trading_day(et.date()):
-        # 早报在 CST 早晨看的是前一夜的美股；只有当"今天美东"休市且模式为 pre 才跳过
-        if eff == "pre" or not is_trading_day(et.date() - timedelta(days=1)):
+    # 1) 休市判断：pre 看"今天美东"是否开市；am 看"最近一次收盘距今是否过久"
+    if eff == "pre":
+        if not is_trading_day(et.date()):
             return False, f"NYSE closed {et.date()}", eff
+    else:
+        ls = last_session(et.date())
+        if (et.date() - ls).days > 4:
+            return False, f"no session since {ls} (long holiday gap)", eff
+
+    # 2) 去重：同一天同一模式只发一次（多条 cron 都触发时靠它兜住）；now 模式不拦
+    path = archive_path(eff, et, cst)
+    if mode != "now" and os.path.exists(path):
+        return False, f"already delivered: {os.path.relpath(path, HERE)}", eff
+
     return True, f"{eff} window ok (CST {cst:%H:%M}, ET {et:%H:%M})", eff
 
 
@@ -216,9 +241,9 @@ def main(argv):
 
     print("[5/5] archiving ...")
     et = ny_now()
-    outdir = os.path.join(HERE, "reports", f"{et:%Y}", f"{et:%m}")
-    os.makedirs(outdir, exist_ok=True)
-    out = os.path.join(outdir, f"{et:%Y-%m-%d}-{eff}.md")
+    cst = datetime.now(CST)
+    out = archive_path(eff, et, cst)
+    os.makedirs(os.path.dirname(out), exist_ok=True)
     with open(out, "w", encoding="utf-8") as f:
         f.write(full)
     print(f"[archive] {out}")
