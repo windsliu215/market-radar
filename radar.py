@@ -128,45 +128,68 @@ def load_prices():
 
 
 # ------------------------------------------------------------------ fred
-def load_fred():
-    url = ("https://fred.stlouisfed.org/graph/fredgraph.csv?id=" + ",".join(FRED_SERIES))
-    raw = fetch(url, proxy_first=False, tries=3, timeout=25)
-    if not raw:
-        return {}
-    out = {}
+def _parse_fred_frames(raw):
+    """multi-series FRED response = zip of csvs; single-series = one csv."""
+    frames = []
     try:
         z = zipfile.ZipFile(io.BytesIO(raw))
-        frames = [n for n in z.namelist() if n.lower().endswith(".csv")]
-        for name in frames:
-            rows = z.read(name).decode("utf-8", "replace").strip().splitlines()
-            if not rows:
+        frames = [z.read(n).decode("utf-8", "replace") for n in z.namelist()
+                  if n.lower().endswith(".csv")]
+    except zipfile.BadZipFile:
+        frames = [raw.decode("utf-8", "replace")]
+    cols = {}
+    for text in frames:
+        rows = text.strip().splitlines()
+        if not rows:
+            continue
+        head = rows[0].split(",")
+        for line in rows[1:]:
+            parts = line.split(",")
+            if len(parts) != len(head):
                 continue
-            head = rows[0].split(",")
-            cols = {h: [] for h in head[1:]}
-            for line in rows[1:]:
-                parts = line.split(",")
-                if len(parts) != len(head):
-                    continue
-                for h, v in zip(head[1:], parts[1:]):
-                    try:
-                        cols[h].append((parts[0], float(v)))
-                    except ValueError:
-                        pass
-            for h, series in cols.items():
-                if series:
-                    vals = [v for _, v in series]
-                    out.setdefault(h, {
-                        "asof": series[-1][0],
-                        "last": vals[-1],
-                        "d1_chg": round(vals[-1] - vals[-2], 4) if len(vals) > 1 else None,
-                        "m1_chg": round(vals[-1] - vals[-22], 4) if len(vals) > 22 else None,
-                        "min_1y": round(min(vals[-260:]), 3),
-                        "max_1y": round(max(vals[-260:]), 3),
-                    })
-    except Exception as e:  # noqa: BLE001
-        ERRORS.append(f"fred parse: {e}")
+            for h, v in zip(head[1:], parts[1:]):
+                try:
+                    cols.setdefault(h, []).append((parts[0], float(v)))
+                except ValueError:
+                    pass
+    out = {}
+    for h, series in cols.items():
+        if not series:
+            continue
+        vals = [v for _, v in series]
+        out[h] = {
+            "asof": series[-1][0],
+            "last": vals[-1],
+            "d1_chg": round(vals[-1] - vals[-2], 4) if len(vals) > 1 else None,
+            "m1_chg": round(vals[-1] - vals[-22], 4) if len(vals) > 22 else None,
+            "min_1y": round(min(vals[-260:]), 3),
+            "max_1y": round(max(vals[-260:]), 3),
+        }
     return out
 
+
+def load_fred():
+    """One multi-series request first; per-series fallback if FRED throttles us."""
+    url = ("https://fred.stlouisfed.org/graph/fredgraph.csv?id=" + ",".join(FRED_SERIES))
+    out = {}
+    raw = fetch(url, proxy_first=False, tries=3, timeout=40)
+    if raw:
+        out = _parse_fred_frames(raw)
+    missing = [s for s in FRED_SERIES if s not in out]
+    if missing:
+        def one(sid):
+            r = fetch(f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}",
+                      proxy_first=False, tries=2, timeout=20)
+            if not r:
+                return {}
+            return _parse_fred_frames(r)
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            for part in ex.map(one, missing[:12]):
+                out.update(part)
+        ERRORS.append(f"fred fallback used for {len(missing)} series"
+                      if len(out) > len(FRED_SERIES) - len(missing) else
+                      f"fred incomplete ({len(missing)} series missing)")
+    return out
 
 # -------------------------------------------------------------- calendar
 def load_calendar(days=21):

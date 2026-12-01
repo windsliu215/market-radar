@@ -211,11 +211,32 @@ def main(argv):
     import llm
     import notify
 
+    nl = "\n"
+
+    def bail(stage):
+        """A hard failure must still reach the user - silence is the worst outcome."""
+        import traceback
+        tb = traceback.format_exc()[-1500:]
+        msg = (f"> ⚠️ 流水线在 **{stage}** 阶段失败，今日没有完整日报。" + nl + nl
+               + "```" + nl + tb + nl + "```")
+        try:
+            res = notify.send_all("⚠️ [MarketRadar] 流水线失败", msg)
+            print("[notify]", json.dumps(res, ensure_ascii=False)[:400])
+        except Exception:
+            traceback.print_exc()
+        sys.exit(1)
+
     print("[1/5] fetching data ...")
-    radar.main()
+    try:
+        radar.main()
+    except Exception:
+        bail("抓数")
 
     print("[2/5] building deterministic brief ...")
-    report.main()
+    try:
+        report.main()
+    except Exception:
+        bail("生成简报")
 
     brief_path = os.path.join(HERE, "brief.md")
     brief = open(brief_path, encoding="utf-8").read()

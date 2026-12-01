@@ -77,6 +77,8 @@ def chat(messages, temperature=0.3, max_tokens=2000, retries=2):
     raise RuntimeError(f"LLM call failed: {type(last).__name__}: {str(last)[:200]}")
 
 
+nl0 = chr(10)
+
 NUM = re.compile(r"(?<![\w.])\d{1,3}(?:,\d{3})*(?:\.\d+)?(?![\w])")
 
 
@@ -103,11 +105,14 @@ def analyse(brief_md, extra_context=""):
                "下面是今日的确定性数据简报（表格已含全部事实与阈值）。请据此写解读。\n\n"
                + brief_md + ("\n\n补充上下文：\n" + extra_context if extra_context else "")}]
     meta = {"model": _cfg()["model"], "base": _cfg()["base"], "attempts": 0}
+    source = brief_md
+    if extra_context:
+        source = source + nl0 + extra_context
     try:
         text, usage = chat(prompt)
         meta["attempts"] = 1
         meta["usage"] = usage
-        missing = verify_numbers(text, brief_md)
+        missing = verify_numbers(text, source)
         if len(missing) > max(3, int(0.08 * len(NUM.findall(text)))):
             meta["attempts"] = 2
             meta["rejected_numbers"] = missing
@@ -116,13 +121,13 @@ def analyse(brief_md, extra_context=""):
                            "上面出现了数据简报里没有的数字：" + ", ".join(missing[:10])
                            + "。请重写，只使用简报里出现过的数字；确实需要新算的比值请写成文字描述。"})
             text2, usage2 = chat(prompt)
-            missing2 = verify_numbers(text2, brief_md)
+            missing2 = verify_numbers(text2, source)
             if len(missing2) <= len(missing):
                 text, usage = text2, usage2
                 missing = missing2
         meta["unverified_numbers"] = missing
         section = "\n\n---\n\n## 5) AI 解读（模型生成，非事实来源）\n\n" + text.strip() + "\n"
-        if missing:
+        if len(missing) > 3:
             section += ("\n> ⚠️ 本段含数据表中未出现的数字：" + ", ".join(missing[:10])
                         + "。请以第 1–4 节的确定性数据为准。\n")
         return section, meta

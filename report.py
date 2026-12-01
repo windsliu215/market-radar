@@ -80,8 +80,25 @@ def fmt(v, nd=2):
     return f"{v:,}"
 
 
+def fv(v):
+    """value or '-' for a missing series."""
+    return "-" if v is None else v
+
+
+def sgn(v, nd=2):
+    """signed number or '-' when the source series is missing (never raises)."""
+    return f"{v:+.{nd}f}" if isinstance(v, (int, float)) else "-"
+
+
+def pct(v, nd=2):
+    return f"{v:.{nd}f}%" if isinstance(v, (int, float)) else "-"
+
+
 def flag(cond, text):
     return f"**{text}**" if cond else text
+
+
+FRED_SERIES_HINT = 15
 
 
 def main():
@@ -113,6 +130,9 @@ def main():
         A("")
         A("> ⚠️ 数据缺口（以下源本次抓取失败，相关指标的判断请以盘中实时值复核）："
           + "; ".join(s["errors"][:6]))
+    if len(F) < 8:
+        A("")
+        A(f"> ⚠️ 本次仅取到 {len(F)}/{FRED_SERIES_HINT} 个宏观序列，打分是在缺失输入上算的，只作方向参考。")
     A("")
 
     # ---------------- regime
@@ -120,12 +140,12 @@ def main():
     A("| 维度 | 打分 | 读数 |")
     A("|---|---|---|")
     comp = R["components"]
-    A(f"| 趋势 | {comp['trend']:+d} | SPX {fmt(p('spx'))}，距 50 日线 {p('spx','vs50')}%，距 200 日线 {p('spx','vs200')}%；NDX 距 200 日线 {p('ndx','vs200')}% |")
-    A(f"| 波动率 | {comp['vol']:+d} | VIX {fmt(p('vix'))}（1年区间 {fr('VIXCLS','min_1y')}~{fr('VIXCLS','max_1y')}），VIX/VIX3M={fmt((p('vix') or 0)/(p('vix3m') or 1))}，MOVE {fmt(p('move'))} |")
-    A(f"| 信用 | {comp['credit']:+d} | 高收益债 OAS {fr('BAMLH0A0HYM2')}%（1月 {fr('BAMLH0A0HYM2','m1_chg'):+.2f}pp），投资级 OAS {fr('BAMLC0A0CM')}% |")
-    A(f"| 利率 | {comp['rates']:+d} | 10Y {fr('DGS10')}%，实际利率(10Y TIPS) {fr('DFII10')}%，2s10s {fr('T10Y2Y')}% |")
-    A(f"| 美元/商品 | {comp['dollar_cmdty']:+d} | DXY {fmt(p('dxy'))}（1月 {p('dxy','m1')}%），WTI {fmt(p('wti'))}（1月 {p('wti','m1')}%），铜 {fmt(p('copper'))}（1月 {p('copper','m1')}%） |")
-    A(f"| 广度 | {comp['breadth']:+d} | RSP/SPY 比值 1 月变化：等权 vs 市值权；IWM 距 200 日线 {p('iwm','vs200')}% |")
+    A(f"| 趋势 | {comp['trend']:+d} | SPX {fmt(p('spx'))}，距 50 日线 {pct(p('spx','vs50'))}，距 200 日线 {pct(p('spx','vs200'))}；NDX 距 200 日线 {pct(p('ndx','vs200'))} |")
+    A(f"| 波动率 | {comp['vol']:+d} | VIX {fmt(p('vix'))}（1年区间 {fv(fr('VIXCLS','min_1y'))}~{fv(fr('VIXCLS','max_1y'))}），VIX/VIX3M={fmt((p('vix') or 0)/(p('vix3m') or 1))}，MOVE {fmt(p('move'))} |")
+    A(f"| 信用 | {comp['credit']:+d} | 高收益债 OAS {fv(fr('BAMLH0A0HYM2'))}%（1月 {sgn(fr('BAMLH0A0HYM2','m1_chg'))}pp），投资级 OAS {fv(fr('BAMLC0A0CM'))}% |")
+    A(f"| 利率 | {comp['rates']:+d} | 10Y {fr('DGS10') if fr('DGS10') is not None else '-'}%，实际利率(10Y TIPS) {fr('DFII10') if fr('DFII10') is not None else '-'}%，2s10s {fr('T10Y2Y') if fr('T10Y2Y') is not None else '-'}% |")
+    A(f"| 美元/商品 | {comp['dollar_cmdty']:+d} | DXY {fmt(p('dxy'))}（1月 {pct(p('dxy','m1'))}），WTI {fmt(p('wti'))}（1月 {pct(p('wti','m1'))}），铜 {fmt(p('copper'))}（1月 {pct(p('copper','m1'))}） |")
+    A(f"| 广度 | {comp['breadth']:+d} | RSP/SPY 比值 1 月变化：等权 vs 市值权；IWM 距 200 日线 {pct(p('iwm','vs200'))} |")
     A("")
 
     # ---------------- dashboard
@@ -184,21 +204,21 @@ def main():
 
     # ---------------- read
     A("## 4) 判断与操作提示\n")
-    A(f"- 当前位置：**{R['regime']}**（{R['score']}/10，原始分 {R['raw']:+d}）")
+    A(f"- 当前位置：**{R['regime']}**（{R['score']}/10，原始分 {int(R['raw']):+d}）")
     sp200 = p('spx', 'vs200') or -99
-    A(f"- 趋势：SPX 距 200 日线 {sp200}%，NDX {p('ndx','vs200')}% —— "
+    A(f"- 趋势：SPX 距 200 日线 {sp200}%，NDX {pct(p('ndx','vs200'))} —— "
       + ("仍在 200 日线上方，属高位回调" if sp200 > 1 else
          "贴近 200 日线，多空分水岭（跌破则趋势转空）" if sp200 > -2 else
          "已跌破 200 日线，中期趋势转弱"))
-    A(f"- 信用：HY OAS 1 月变化 {fr('BAMLH0A0HYM2','m1_chg'):+.2f}pp —— "
+    A(f"- 信用：HY OAS 1 月变化 {sgn(fr('BAMLH0A0HYM2','m1_chg'))}pp —— "
       f"{'信用市场未确认下跌，股债背离' if (fr('BAMLH0A0HYM2','m1_chg') or 0) < 0.25 else '信用在同步走阔，风险偏高'}")
-    A(f"- 利率：实际利率 {fr('DFII10')}% —— "
+    A(f"- 利率：实际利率 {fv(fr('DFII10'))}% —— "
       f"{'对高估值成长股构成持续压制' if (fr('DFII10') or 0) > 2 else '估值压力可控'}")
-    A(f"- 美元：DXY {fmt(p('dxy'))}（1月 {p('dxy','m1')}%）—— "
+    A(f"- 美元：DXY {fmt(p('dxy'))}（1月 {pct(p('dxy','m1'))}）—— "
       f"{'强美元压制跨国公司盈利与新兴市场' if (p('dxy','m1') or 0) > 1 else '美元走弱利多风险资产'}")
     A("")
     A("**失效条件（What would change my mind）**")
-    A(f"- 转多的触发：HY OAS 回落至 3.3% 下方 + SPX 收复 50 日线（当前 {p('spx','vs50')}%）+ VIX 回落 17 以下")
+    A(f"- 转多的触发：HY OAS 回落至 3.3% 下方 + SPX 收复 50 日线（当前 {pct(p('spx','vs50'))}）+ VIX 回落 17 以下")
     A(f"- 转空的触发：HY OAS 突破 4.0% + 10Y 突破 5.3%（1年高点）+ SPX 失守 200 日线")
     A("")
     A("_Education only, not investment advice._")
