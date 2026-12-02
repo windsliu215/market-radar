@@ -351,9 +351,11 @@ def main(argv):
     print("[5/6] delivering ...")
     if dry:
         os.environ["DRY_RUN"] = "1"
+    digest = wecom_digest(snap, full, report_url(eff, ny_now(), datetime.now(CST)))
+    print("[wecom-digest]", digest.replace(chr(10), " | ")[:400])
     results = notify.send_all(subj, full, html_body=html_email,
                               images=[(k, png) for k, _, png in chart_list],
-                              wecom_md=wecom_digest(snap, full, report_url(eff, ny_now(), datetime.now(CST))))
+                              wecom_md=digest)
     print("[notify]", json.dumps(results, ensure_ascii=False)[:600])
 
     print("[6/6] archiving ...")
