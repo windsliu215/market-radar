@@ -80,17 +80,7 @@ jobs:
           probe 'tradingview calendar' 'https://economic-calendar.tradingview.com/events?from=2026-01-01T00:00:00.000Z&to=2026-01-02T00:00:00.000Z&countries=US'
           probe 'api.deepseek.com' 'https://api.deepseek.com/v1/models'
           printf '%-46s ' 'smtp.163.com:465 (TLS)'
-          python - <<'EOF'
-import socket, ssl, time
-try:
-    t = time.time()
-    s = socket.create_connection(('smtp.163.com', 465), timeout=12)
-    c = ssl.create_default_context().wrap_socket(s, server_hostname='smtp.163.com')
-    banner = c.recv(120).decode(errors="replace").strip()
-    print(f"OK {time.time()-t:.2f}s  {banner[:60]}")
-except Exception as e:
-    print(f"FAIL {type(e).__name__}: {e}")
-EOF
+          python -c "import socket,ssl,time;t=time.time();s=socket.create_connection(('smtp.163.com',465),timeout=12);c=ssl.create_default_context().wrap_socket(s,server_hostname='smtp.163.com');print('OK %.2fs'%(time.time()-t), c.recv(120).decode('utf-8','replace')[:50].strip())" 2>&1 | tail -2
 
       - name: Run pipeline (guard decides whether to actually send)
         if: github.event.inputs.probe_only != 'true'
