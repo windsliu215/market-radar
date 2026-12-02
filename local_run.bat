@@ -15,6 +15,7 @@ if defined PROXY_CLI (
   echo [warn] PROXY_CLI not set - assuming proxy is already on
 )
 
+set RADAR_CACHE=off
 set REPORT_DIR=reports-local
 set MODE=%1
 if "%MODE%"=="" set MODE=auto

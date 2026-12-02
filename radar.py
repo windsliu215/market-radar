@@ -343,6 +343,8 @@ def _cache_load():
 
 
 def _cache_save(fred):
+    if os.environ.get("RADAR_CACHE", "").lower() in ("off", "0", "no"):
+        return  # 本地试跑不要覆盖云端台账里的缓存
     """Persist last-good values so a dead source degrades to stale, not to a hole."""
     try:
         os.makedirs(CACHE_DIR, exist_ok=True)
