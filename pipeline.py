@@ -352,7 +352,7 @@ def main(argv):
     if dry:
         os.environ["DRY_RUN"] = "1"
     digest = wecom_digest(snap, full, report_url(eff, ny_now(), datetime.now(CST)))
-    print("[wecom-digest]", digest.replace(chr(10), " | ")[:400])
+    print("[wecom-digest]", digest.replace(chr(10), " | ")[:800])
     results = notify.send_all(subj, full, html_body=html_email,
                               images=[(k, png) for k, _, png in chart_list],
                               wecom_md=digest)
