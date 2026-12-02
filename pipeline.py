@@ -203,14 +203,22 @@ def prune_html(keep=10):
             pass
 
 def report_url(eff, et, cst):
-    """Public-ish link to the archived HTML (GitHub blob URL when running in CI)."""
-    repo = os.environ.get("GITHUB_REPOSITORY")
-    if not repo:
-        return ""
+    """Link for humans (WeCom/email). Priority:
+
+    1. PAGES_BASE  -> a static host (GitHub Pages etc). Renders HTML, no login.
+    2. PUBLIC=1    -> GitHub blob URL (renders source only - last resort).
+    3. otherwise   -> "" (no useless link)
+    """
     day = cst.date() if eff == "am" else et.date()
     root = os.environ.get("REPORT_DIR") or "reports"
-    return (f"https://github.com/{repo}/blob/main/{root}/{day:%Y}/{day:%m}/{day}-{eff}.html")
-
+    rel = f"{root}/{day:%Y}/{day:%m}/{day}-{eff}.html"
+    base = (os.environ.get("PAGES_BASE") or "").rstrip("/")
+    if base:
+        return f"{base}/{rel}"
+    repo = os.environ.get("GITHUB_REPOSITORY")
+    if repo and os.environ.get("REPORT_PUBLIC", "").lower() in ("1", "true", "yes"):
+        return f"https://github.com/{repo}/blob/main/{rel}"
+    return ""
 
 def wecom_digest(snap, full_md, url=""):
     """WeCom renders markdown only - send a compact digest, not the whole report."""
