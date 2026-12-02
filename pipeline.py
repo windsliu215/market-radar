@@ -188,6 +188,75 @@ def subject_for(eff, score, regime, brief):
             + (f" | 今日: {tag}" if tag else ""))
 
 
+def prune_html(keep=10):
+    """Chart-heavy HTML is a few hundred KB; keep only the last N so the repo stays small."""
+    base = os.path.join(HERE, os.environ.get("REPORT_DIR") or "reports")
+    found = []
+    for dirpath, _, files in os.walk(base):
+        found += [os.path.join(dirpath, f) for f in files if f.endswith(".html")]
+    found.sort(key=os.path.getmtime, reverse=True)
+    for old in found[keep:]:
+        try:
+            os.remove(old)
+            print(f"[archive] pruned {os.path.relpath(old, HERE)}")
+        except OSError:
+            pass
+
+def report_url(eff, et, cst):
+    """Public-ish link to the archived HTML (GitHub blob URL when running in CI)."""
+    repo = os.environ.get("GITHUB_REPOSITORY")
+    if not repo:
+        return ""
+    day = cst.date() if eff == "am" else et.date()
+    root = os.environ.get("REPORT_DIR") or "reports"
+    return (f"https://github.com/{repo}/blob/main/{root}/{day:%Y}/{day:%m}/{day}-{eff}.html")
+
+
+def wecom_digest(snap, full_md, url=""):
+    """WeCom renders markdown only - send a compact digest, not the whole report."""
+    px = snap.get("prices", {})
+    fr = snap.get("fred", {})
+
+    def p(k):
+        v = (px.get(k) or {}).get("last")
+        return "-" if v is None else f"{v:,.2f}"
+
+    def m1(k):
+        v = (px.get(k) or {}).get("m1")
+        return "" if v is None else f"({v:+.1f}%/1m)"
+
+    hy = (fr.get("BAMLH0A0HYM2") or {}).get("last")
+    hy_txt = "-" if hy is None else f"{hy:.2f}%"
+    reg = snap.get("regime", {})
+    lines = [
+        f"**{reg.get('regime', '').split(chr(40))[0].strip()} · {reg.get('score')}/10**",
+        "",
+        f"标普 {p('spx')} {m1('spx')} · 纳指 {p('ndx')} {m1('ndx')}",
+        f"VIX {p('vix')} · 10Y {(fr.get('DGS10') or {}).get('last', '-')}% · DXY {p('dxy')}",
+        f"WTI {p('wti')} · 金 {p('gold')} · HY OAS {hy_txt}",
+        "",
+    ]
+    # next high-impact events
+    evs = [e for e in (snap.get("calendar") or []) if e.get("impact") == "HIGH"][:5]
+    if evs:
+        lines.append("**关键事件（北京时间）**")
+        for e in evs:
+            try:
+                t = datetime.fromisoformat(e["utc"].replace("Z", "+00:00")).astimezone(CST)
+                fc = e.get("forecast") if e.get("forecast") is not None else "-"
+                pv = e.get("previous") if e.get("previous") is not None else "-"
+                lines.append(f"- {t:%m-%d %H:%M} {e['title']}（预期 {fc} / 前值 {pv}）")
+            except Exception:  # noqa: BLE001
+                continue
+    # AI one-liner
+    sec = full_md.split("### ①")
+    if len(sec) > 1:
+        one = sec[1].split("###")[0].strip().lstrip("一句话结论").strip()
+        lines += ["", "**结论**", one[:300]]
+    if url:
+        lines += ["", f"[完整图表版报告（含 6 张图表）]({url})"]
+    return "\n".join(lines)
+
 def main(argv):
     mode = "auto"
     args = [a for a in argv[1:]]
@@ -227,13 +296,13 @@ def main(argv):
             traceback.print_exc()
         sys.exit(1)
 
-    print("[1/5] fetching data ...")
+    print("[1/6] fetching data ...")
     try:
         radar.main()
     except Exception:
         bail("抓数")
 
-    print("[2/5] building deterministic brief ...")
+    print("[2/6] building deterministic brief ...")
     try:
         report.main()
     except Exception:
@@ -241,27 +310,45 @@ def main(argv):
 
     brief_path = os.path.join(HERE, "brief.md")
     brief = open(brief_path, encoding="utf-8").read()
-    hdr = f"> 模式：{'盘前（美东开盘前）' if eff == 'pre' else '早报（北京早晨看隔夜）'} · 生成于 {datetime.now(CST):%Y-%m-%d %H:%M} CST\n"
+    hdr = (f"> 模式：{'盘前（美东开盘前）' if eff == 'pre' else '早报（北京早晨看隔夜）'} "
+           f"· 生成于 {datetime.now(CST):%Y-%m-%d %H:%M} CST" + nl)
     brief = brief.replace("\n\n## 1)", "\n\n" + hdr + "\n## 1)", 1)
 
-    print("[3/5] LLM analysis ...")
+    print("[3/6] LLM analysis ...")
     ctx = prev_regime()
     section, meta = llm.analyse(brief, ctx)
     print("[llm]", json.dumps(meta, ensure_ascii=False)[:400])
     full = brief + section
 
     snap = json.load(open(os.path.join(HERE, "snapshot.json"), encoding="utf-8"))
+    snap["mode"] = eff
     regime = snap["regime"]["regime"]
     score = snap["regime"]["score"]
     subj = subject_for(eff, score, regime, brief)
 
-    print("[4/5] delivering ...")
+    print("[4/6] charts + HTML ...")
+    chart_list = []
+    html_email = html_file = None
+    try:
+        import charts
+        import report_html
+        chart_list = charts.build(snap)
+        url = report_url(eff, ny_now(), datetime.now(CST))
+        html_email = report_html.build(full, snap, chart_list, mode="email")
+        html_file = report_html.build(full, snap, chart_list, mode="file", report_url=url)
+        print(f"[charts] {len(chart_list)} charts, {sum(len(c[2]) for c in chart_list) // 1024} KB png")
+    except Exception:
+        print("[charts] skipped:", traceback.format_exc()[-300:])
+
+    print("[5/6] delivering ...")
     if dry:
         os.environ["DRY_RUN"] = "1"
-    results = notify.send_all(subj, full)
+    results = notify.send_all(subj, full, html_body=html_email,
+                              images=[(k, png) for k, _, png in chart_list],
+                              wecom_md=wecom_digest(snap, full, report_url(eff, ny_now(), datetime.now(CST))))
     print("[notify]", json.dumps(results, ensure_ascii=False)[:600])
 
-    print("[5/5] archiving ...")
+    print("[6/6] archiving ...")
     et = ny_now()
     cst = datetime.now(CST)
     out = archive_path(eff, et, cst)
@@ -269,6 +356,12 @@ def main(argv):
     with open(out, "w", encoding="utf-8") as f:
         f.write(full)
     print(f"[archive] {out}")
+    if html_file:
+        html_out = out.replace(".md", ".html")
+        with open(html_out, "w", encoding="utf-8") as f:
+            f.write(html_file)
+        print(f"[archive] {html_out} ({len(html_file) // 1024} KB)")
+        prune_html(int(os.environ.get("HTML_KEEP") or 10))
     print(f"[done] {time.time() - t0:.1f}s")
 
 

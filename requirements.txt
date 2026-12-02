@@ -1,0 +1,2 @@
+# charts only; everything else is stdlib
+matplotlib>=3.8

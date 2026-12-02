@@ -1,17 +1,14 @@
 #!/usr/bin/env python3
-"""Delivery layer: email (SMTP) + 企业微信 group robot. Both optional, both env-driven.
+"""Delivery layer: email (SMTP, HTML + inline charts) + 企业微信群机器人.
 
 Env:
-  MAIL_TO, MAIL_FROM, SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS   [email]
-  WECOM_WEBHOOK                                                    [企业微信群机器人]
-  WECOM_WEBHOOK_MENTION (optional, e.g. "@all")
+  MAIL_TO, MAIL_FROM, SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS
+  WECOM_WEBHOOK, WECOM_WEBHOOK_MENTION
   DRY_RUN=1 -> render only, send nothing
 
-Graceful: a failing channel never blocks the other one; both failures are
-reported back to the caller (which turns them into a workflow annotation).
+A failing channel never blocks the other one; both outcomes are reported back.
 """
-import base64
-import html
+import html as _html
 import json
 import os
 import re
@@ -22,72 +19,35 @@ import urllib.request
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate
 
+try:  # shared converter (same styling as the HTML report)
+    from report_html import md_to_html  # noqa: F401
+except Exception:  # noqa: BLE001
+    md_to_html = None
+
 DRY = os.environ.get("DRY_RUN") in ("1", "true", "yes")
 
 
-# --------------------------------------------------------------- md -> html
-def _inline(t):
-    t = html.escape(t)
-    t = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", t)
-    t = re.sub(r"`(.+?)`", r"<code>\1</code>", t)
-    t = re.sub(r"\[(.+?)\]\((.+?)\)", r'<a href="\2">\1</a>', t)
-    t = t.replace("⚠️", "⚠️")
-    return t
-
-
-def md_to_html(md):
-    out, i = [], 0
-    lines = md.split("\n")
-    in_code = False
-    while i < len(lines):
-        ln = lines[i]
-        if ln.startswith("```"):
-            in_code = not in_code
-            out.append("<pre style='background:#f6f8fa;padding:10px;border-radius:6px;font-size:12px;overflow:auto'>" if in_code else "</pre>")
-            i += 1
-            continue
-        if in_code:
-            out.append(html.escape(ln))
-            i += 1
-            continue
-        if re.match(r"^\|.*\|$", ln) and i + 1 < len(lines) and re.match(r"^\|[\s:\-|]+\|$", lines[i + 1]):
-            head = [c.strip() for c in ln.strip("|").split("|")]
-            i += 2
-            body = []
-            while i < len(lines) and lines[i].startswith("|"):
-                body.append([c.strip() for c in lines[i].strip("|").split("|")])
-                i += 1
-            out.append("<table style='border-collapse:collapse;width:100%;font-size:12px;margin:8px 0'>")
-            out.append("<tr>" + "".join(
-                f"<th style='border:1px solid #d0d7de;background:#eef2f6;padding:5px;text-align:left'>{_inline(c)}</th>"
-                for c in head) + "</tr>")
-            for r in body:
-                out.append("<tr>" + "".join(
-                    f"<td style='border:1px solid #d0d7de;padding:5px'>{_inline(c)}</td>" for c in r) + "</tr>")
-            out.append("</table>")
-            continue
+def _fallback_md_to_html(md):
+    """Used only if report_html is missing (keeps delivery self-contained)."""
+    out = []
+    for ln in md.split("\n"):
         m = re.match(r"^(#{1,4})\s+(.*)$", ln)
         if m:
-            lvl = len(m.group(1))
-            size = {1: 20, 2: 17, 3: 15, 4: 14}[lvl]
-            out.append(f"<h{lvl} style='font-size:{size}px;margin:16px 0 6px'>{_inline(m.group(2))}</h{lvl}>")
-        elif ln.startswith("> "):
-            out.append(f"<blockquote style='border-left:3px solid #d0d7de;margin:8px 0;padding-left:10px;color:#57606a'>{_inline(ln[2:])}</blockquote>")
-        elif ln.strip() == "---":
-            out.append("<hr style='border:none;border-top:1px solid #d0d7de;margin:14px 0'>")
-        elif re.match(r"^[-*]\s+", ln):
-            out.append(f"<div style='margin:3px 0'>• {_inline(ln[2:])}</div>")
-        elif ln.strip() == "":
-            out.append("")
-        else:
-            out.append(f"<p style='margin:6px 0;line-height:1.55'>{_inline(ln)}</p>")
-        i += 1
-    return ("<div style=\"font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;"
-            "max-width:900px;color:#1f2328\">" + "\n".join(out) + "</div>")
+            out.append(f"<h{len(m.group(1))}>{_html.escape(m.group(2))}</h{len(m.group(1))}>")
+        elif ln.strip():
+            txt = _html.escape(ln)
+            txt = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", txt)
+            out.append(f"<p>{txt}</p>")
+    return "<div>" + "\n".join(out) + "</div>"
+
+
+def md(markdown_text):
+    fn = md_to_html or _fallback_md_to_html
+    return fn(markdown_text)
 
 
 # -------------------------------------------------------------------- email
-def send_email(subject, md_body, cfg=None):
+def send_email(subject, text_body, html_body=None, images=None, cfg=None):
     cfg = cfg or {
         "to": os.environ.get("MAIL_TO", ""),
         "frm": os.environ.get("MAIL_FROM") or os.environ.get("SMTP_USER", ""),
@@ -96,38 +56,48 @@ def send_email(subject, md_body, cfg=None):
         "user": os.environ.get("SMTP_USER", ""),
         "pwd": os.environ.get("SMTP_PASS", ""),
     }
-    if not (cfg["to"] and cfg["host"] and cfg["user"] and cfg["pwd"]):
-        return {"channel": "email", "status": "skipped", "reason": "SMTP_*/MAIL_TO not configured"}
+    missing = [k for k in ("to", "host", "user", "pwd") if not cfg[k]]
+    if missing:
+        return {"channel": "email", "status": "skipped",
+                "reason": "missing " + ",".join(missing).upper()}
     msg = EmailMessage()
     msg["Subject"] = subject
     msg["From"] = formataddr(("Market Radar", cfg["frm"] or cfg["user"]))
     msg["To"] = cfg["to"]
     msg["Date"] = formatdate(localtime=True)
-    msg.set_content(md_body)
-    msg.add_alternative(md_to_html(md_body), subtype="html")
+    msg.set_content(text_body)
+    if html_body:
+        msg.add_alternative(html_body, subtype="html")
+        if images:
+            part = msg.get_payload()[-1]  # the text/html part
+            for key, png in images:
+                part.add_related(png, maintype="image", subtype="png",
+                                 cid=f"<{key}>", filename=f"{key}.png")
     if DRY:
-        return {"channel": "email", "status": "dry-run", "to": cfg["to"], "bytes": len(md_body)}
+        return {"channel": "email", "status": "dry-run", "to": cfg["to"],
+                "bytes": len(text_body), "images": len(images or [])}
     try:
         if cfg["port"] == 465:
             with smtplib.SMTP_SSL(cfg["host"], cfg["port"],
-                                  context=ssl.create_default_context(), timeout=30) as s:
+                                  context=ssl.create_default_context(), timeout=40) as s:
                 s.login(cfg["user"], cfg["pwd"])
                 s.send_message(msg)
         else:
-            with smtplib.SMTP(cfg["host"], cfg["port"], timeout=30) as s:
+            with smtplib.SMTP(cfg["host"], cfg["port"], timeout=40) as s:
                 s.ehlo()
                 s.starttls(context=ssl.create_default_context())
                 s.login(cfg["user"], cfg["pwd"])
                 s.send_message(msg)
-        return {"channel": "email", "status": "sent", "to": cfg["to"]}
+        return {"channel": "email", "status": "sent", "to": cfg["to"], "images": len(images or [])}
     except Exception as e:  # noqa: BLE001
-        return {"channel": "email", "status": "error", "reason": f"{type(e).__name__}: {str(e)[:160]}"}
+        return {"channel": "email", "status": "error",
+                "reason": f"{type(e).__name__}: {str(e)[:200]}"}
 
 
 # ------------------------------------------------------------------- wecom
-def _chunks(md, limit=3800):
+def _chunks(text, limit=3600):
     parts, cur = [], ""
-    for ln in md.split("\n"):
+    for ln in text.split("\n"):
         if len((cur + ln + "\n").encode()) > limit:
             if cur:
                 parts.append(cur)
@@ -136,7 +106,7 @@ def _chunks(md, limit=3800):
             cur += ln + "\n"
     if cur.strip():
         parts.append(cur)
-    return parts or [md]
+    return parts or [text]
 
 
 def send_wecom(subject, md_body, webhook=None, mention=None, limit=3600):
@@ -170,16 +140,20 @@ def send_wecom(subject, md_body, webhook=None, mention=None, limit=3600):
     return {"channel": "wecom", "status": state, "messages": len(chunks), "detail": results}
 
 
-def send_all(subject, md_body):
-    res = []
-    for fn in (send_email, send_wecom):
-        try:
-            res.append(fn(subject, md_body))
-        except Exception as e:  # noqa: BLE001
-            res.append({"channel": fn.__name__, "status": "error", "reason": str(e)[:160]})
-    return res
+def send_all(subject, text_body, html_body=None, images=None, wecom_md=None):
+    """Email gets the HTML (+charts); WeCom gets markdown (it cannot render images)."""
+    out = []
+    try:
+        out.append(send_email(subject, text_body, html_body, images))
+    except Exception as e:  # noqa: BLE001
+        out.append({"channel": "email", "status": "error", "reason": str(e)[:200]})
+    try:
+        out.append(send_wecom(subject, wecom_md or text_body))
+    except Exception as e:  # noqa: BLE001
+        out.append({"channel": "wecom", "status": "error", "reason": str(e)[:200]})
+    return out
 
 
 if __name__ == "__main__":
-    md = open("brief.md", encoding="utf-8").read()
-    print(json.dumps(send_all("测试 - MarketRadar", md), ensure_ascii=False, indent=1))
+    body = open("brief.md", encoding="utf-8").read()
+    print(json.dumps(send_all("测试 - MarketRadar", body, md(body)), ensure_ascii=False, indent=1))

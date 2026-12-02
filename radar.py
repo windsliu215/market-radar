@@ -75,7 +75,7 @@ def _curl(url, use_proxy, timeout=35):
     exe = shutil.which("curl")
     if not exe:
         raise RuntimeError("curl not available")
-    variants = ([], ["-A", "Mozilla/5.0", "--http1.1"], ["--http2"])
+    variants = ([], ["-A", "Mozilla/5.0", "--http1.1"])
     last = None
     for extra in variants:
         cmd = [exe, "-sS", "--http1.1", "--max-time", str(timeout)] + extra
@@ -122,7 +122,7 @@ def fetch(url, proxy_first=True, tries=2, timeout=9, headers=None, prefer_curl=F
 
 
 # ---------------------------------------------------------------- prices
-def yahoo(sym, rng="1y"):
+def yahoo(sym, rng="2y"):
     raw = None
     path = f"v8/finance/chart/{urllib.parse.quote(sym, safe='')}?range={rng}&interval=1d"
     for host in ("query2.finance.yahoo.com", "query1.finance.yahoo.com"):
@@ -133,9 +133,13 @@ def yahoo(sym, rng="1y"):
         return sym, None
     try:
         res = json.loads(raw)["chart"]["result"][0]
-        closes = [c for c in res["indicators"]["quote"][0].get("close", []) if c is not None]
+        q = res["indicators"]["quote"][0]
+        ts = res.get("timestamp") or []
+        rows = [(t, c) for t, c in zip(ts, q.get("close", [])) if c is not None]
+        closes = [c for _, c in rows]
+        dates = [datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d") for t, _ in rows]
         meta = res.get("meta", {})
-        return sym, {"closes": closes,
+        return sym, {"closes": closes, "dates": dates,
                      "last": meta.get("regularMarketPrice") or (closes[-1] if closes else None)}
     except Exception:  # noqa: BLE001
         return sym, None
@@ -168,7 +172,8 @@ def load_prices():
             "vs50": round((c[-1] / s50 - 1) * 100, 2) if s50 else None,
             "vs200": round((c[-1] / s200 - 1) * 100, 2) if s200 else None,
             "off_52wh": round((c[-1] / max(c) - 1) * 100, 2),
-            "series": c[-260:],
+            "series": c[-520:],
+            "dates": (d.get("dates") or [])[-520:],
         }
     return out
 
@@ -205,6 +210,7 @@ def _parse_fred_frames(raw):
         vals = [v for _, v in series]
         out[h] = {
             "src": "fred",
+            "series": [[d, v] for d, v in series[-260:]],
             "asof": series[-1][0],
             "last": vals[-1],
             "d1_chg": round(vals[-1] - vals[-2], 4) if len(vals) > 1 else None,
