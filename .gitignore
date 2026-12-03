@@ -12,3 +12,4 @@ env.local
 .runlog.txt
 reports-local/
 # cache/ IS committed on purpose (stale fallback for dead sources)
+logs/
