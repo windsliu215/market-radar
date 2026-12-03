@@ -99,6 +99,42 @@ Authorization: Bearer <fine-grained PAT, Actions: write>
 {"ref":"main","inputs":{"mode":"auto"}}
 ```
 
+
+### 用第三方 cron（cron-job.org）做第三层兜底
+
+GitHub 的 `schedule` 在这台账号上一直不投递，所以用外部调度器直接打 dispatch 接口，完全不依赖本机开机。
+
+**第 1 步：建 fine-grained PAT（只在网页做，API 建不了）**
+
+1. https://github.com/settings/personal-access-tokens/new
+2. Token name: `market-radar-cron`；Expiration: 90 天
+3. Resource owner: `windsliu215`；Repository access: **Only select repositories** → 只勾 `market-radar`
+4. Permissions → Repository permissions → **Actions: Read and write**（其余留 No access）
+5. Generate token，复制 `github_pat_...`（只显示一次）
+
+**第 2 步：在 cron-job.org 建任务**
+
+| 字段 | 值 |
+|---|---|
+| URL | `https://api.github.com/repos/windsliu215/market-radar/actions/workflows/radar.yml/dispatches` |
+| Method | `POST` |
+| Header 1 | `Authorization: Bearer github_pat_xxx` |
+| Header 2 | `Accept: application/vnd.github+json` |
+| Header 3 | `Content-Type: application/json` |
+| Body | `{"ref":"main","inputs":{"mode":"auto"}}` |
+| 成功判定 | HTTP **204** |
+| 时间 | 每天 07:00、07:30、20:50、21:10（时区选 Asia/Shanghai） |
+
+**第 3 步：本机验证一次**（PowerShell，把 TOKEN 换成你的）
+
+```powershell
+$h = @{ Authorization = "Bearer $env:GH_PAT"; Accept = "application/vnd.github+json" }
+$b = '{"ref":"main","inputs":{"mode":"auto"}}'
+Invoke-WebRequest -Method POST -Headers $h -Body $b -ContentType "application/json" -Uri `
+  "https://api.github.com/repos/windsliu215/market-radar/actions/workflows/radar.yml/dispatches" -UseBasicParsing
+```
+
+返回 204 就通了。之后 GitHub cron / 本机任务 / 外部 cron 三路并存也没关系：守卫 + 归档去重保证一个时点只发一条。
 ## 故障排查
 ## 故障排查
 
