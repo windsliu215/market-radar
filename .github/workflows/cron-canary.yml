@@ -3,7 +3,7 @@
 name: cron-canary
 on:
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "7,37 * * * *"   # 避开整点
   workflow_dispatch:
 jobs:
   canary:
