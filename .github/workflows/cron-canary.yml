@@ -1,0 +1,12 @@
+# 金丝雀：只用来确认 GitHub 的 cron 调度到底有没有在工作（每 30 分钟一次）。
+# 确认 cron 正常后可以删掉这个文件；它不发任何消息、不碰数据。
+name: cron-canary
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+jobs:
+  canary:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "cron fired $(date -u) event=${{ github.event_name }}"
