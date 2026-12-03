@@ -59,6 +59,47 @@ python report.py                  # 只重算规则简报
 - 休市日由 `pipeline.nyse_holidays()` 按规则**每年自动算**（含 Good Friday、Juneteenth、周末顺延），不需要维护清单。
 - GitHub Actions 的 cron 有 0–15 分钟排队延迟，窗口留了 20 分钟余量；需要秒级准时请改本地计划任务。
 
+## 定时可靠性：GitHub cron 不触发时的兜底
+
+本仓库的 `on.schedule` 出现过 **连续 2 天、8 条 cron 表达式、0 次触发**的情况：`workflow_dispatch` 正常、
+`gh api "repos/.../actions/runs?event=schedule"` 的 `total_count` 恒为 0、GitHub Status 显示 Actions operational。
+为了不再出现「早上 7 点没收到」，做了三层兜底：
+
+| 层 | 机制 | 生效条件 |
+|---|---|---|
+| 1 | GitHub 自带 cron（每个时点 2–3 条） | GitHub 调度正常时 |
+| 2 | **本机 Windows 任务计划**：`scripts/trigger_cloud.bat` 调 `gh workflow run`（3 秒，不含计算） | 电脑开机且在线 |
+| 3 | 本机直接跑完整流水线（`trigger_cloud.bat` 在 dispatch 失败时自动 fallback，需代理在线） | GitHub 不可达 |
+
+已注册的计划任务（周一至周五，均开启「错过就补跑」+「唤醒计算机」）：
+
+```
+MarketRadar_AM_0700   07:00   gh workflow run radar.yml -f mode=auto
+MarketRadar_AM_0730   07:30   备份
+MarketRadar_PRE_2050  20:50   夏令时/冬令时都落在美东 07:50-08:50 窗口内
+MarketRadar_PRE_2110  21:10   备份
+```
+
+重复触发不会重复发：`pipeline.decide()` 检查 `reports/…/<日期>-<am|pre>.md` 是否已存在，存在就 `exit 3`。
+早报窗口放宽到 **北京 07:00–11:00**，晚到（例如 09:30 才开机）也能补发当天那份。
+
+检查计划任务：
+
+```powershell
+Get-ScheduledTask -TaskName MarketRadar_* | Select TaskName, State
+Get-ScheduledTaskInfo -TaskName MarketRadar_AM_0700
+Get-Content "$env:USERPROFILE\invest-radar\logs\trigger.log" -Tail 20
+```
+
+要让第三方 cron 服务（cron-job.org / Cloudflare Worker）兜底，只需让它 POST：
+
+```
+POST https://api.github.com/repos/windsliu215/market-radar/actions/workflows/radar.yml/dispatches
+Authorization: Bearer <fine-grained PAT, Actions: write>
+{"ref":"main","inputs":{"mode":"auto"}}
+```
+
+## 故障排查
 ## 故障排查
 
 | 现象 | 原因 / 处理 |
